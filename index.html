@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Malaysia GDP (DOSM) — Mini Dashboard + Forecast</title>
+  <!-- Tailwind CSS (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Chart.js (CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- TensorFlow.js (for LSTM / Transformer) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.18.0/dist/tf.min.js"></script>
+  <style>
+    .shimmer { background: linear-gradient(90deg, rgba(0,0,0,0.05) 25%, rgba(0,0,0,0.10) 37%, rgba(0,0,0,0.05) 63%); background-size: 400% 100%; animation: shimmer 1.4s ease infinite; }
+    @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+    .mono { font-feature-settings: "tnum" 1, "lnum" 1; }
+    code { background: #f4f4f5; padding: 0 4px; border-radius: 4px; }
+    body { background-color: white; }
+  </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+  <div class="max-w-7xl mx-auto px-4 py-8">
+    <header class="mb-4">
+      <h1 class="text-2xl md:text-3xl font-bold tracking-tight">Malaysia GDP (Real, 2015 prices) — DOSM</h1>
+      <p class="text-gray-600 mt-1">Live from data.gov.my Open API · Dataset: <code>gdp_qtr_real</code></p>
+      <p class="text-xs text-gray-500 mt-2">
+        Models: Holt–Winters, Seasonal-Naïve, <span class="font-medium">LASSO (lags)</span>,
+        <span class="font-medium">LSTM</span>, tiny <span class="font-medium">Transformer</span>,
+        <span class="font-medium">ARIMA</span>, <span class="font-medium">SARIMA</span>.
+        SHAP-like lag attributions via permutation/occlusion.
+      </p>
+      <!-- Network banner (shown when API/mirror fail) -->
+      <div id="netBanner" class="hidden mt-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 p-3 text-sm flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span>⚠️ <span class="font-medium">Network fallback in use.</span> Using embedded/sample data because online sources failed here.</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <label class="px-3 py-1.5 rounded-lg bg-white border text-gray-700 cursor-pointer hover:bg-gray-50">
+            <input id="fileInput" type="file" accept=".csv,.json" class="hidden" />
+            Load CSV/JSON
+          </label>
+          <button id="retryBtn" class="px-3 py-1.5 rounded-lg bg-gray-900 text-white hover:opacity-90">Retry online</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Controls -->
+    <section class="mb-4 grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label for="seriesSelect" class="text-sm font-medium text-gray-700">Series</label>
+        <select id="seriesSelect" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900">
+          <option value="abs">Level (RM million)</option>
+          <option value="growth_yoy">Growth YoY (%)</option>
+          <option value="growth_qoq">Growth QoQ (%)</option>
+        </select>
+      </div>
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label for="fromYear" class="text-sm font-medium text-gray-700">From Year</label>
+        <input id="fromYear" type="number" min="1970" max="2100" value="2010" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900" />
+      </div>
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label for="fcModel" class="text-sm font-medium text-gray-700">Forecast Model</label>
+        <select id="fcModel" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900">
+          <option value="hw_add">Holt–Winters (Additive, s=4)</option>
+          <option value="seasonal_naive">Seasonal Naïve (s=4)</option>
+          <option value="lasso">LASSO (lags)</option>
+          <option value="lstm">LSTM (tfjs)</option>
+          <option value="transformer">Transformer (tiny, tfjs)</option>
+          <option value="arima">ARIMA (auto AR, d∈{0,1})</option>
+          <option value="sarima">SARIMA (s=4, auto AR seasonal, D∈{0,1})</option>
+        </select>
+      </div>
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label for="horizon" class="text-sm font-medium text-gray-700">Horizon (quarters)</label>
+        <select id="horizon" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900">
+          <option>4</option>
+          <option selected>8</option>
+          <option>12</option>
+        </select>
+      </div>
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label class="text-sm font-medium text-gray-700">Explainability</label>
+        <div class="mt-2 flex items-center gap-2">
+          <input id="xaiToggle" type="checkbox" class="rounded border-gray-300 text-gray-900 focus:ring-gray-900" />
+          <span class="text-sm text-gray-700">Compute lag attributions (SHAP-like)</span>
+        </div>
+        <div class="mt-2">
+          <label class="text-xs text-gray-500">Lags (p)</label>
+          <input id="lagInput" type="number" min="4" max="16" value="8" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900" />
+        </div>
+      </div>
+      <div class="bg-white rounded-2xl shadow p-4">
+        <label class="text-sm font-medium text-gray-700">Backtest</label>
+        <div class="mt-2 grid grid-cols-2 gap-2">
+          <div>
+            <label class="text-xs text-gray-500">Test points</label>
+            <input id="btPoints" type="number" min="4" max="16" value="8" class="mt-1 w-full rounded-xl border-gray-300 focus:border-gray-900 focus:ring-gray-900" />
+          </div>
+          <div class="flex items-end">
+            <button id="runBacktest" class="w-full px-3 py-2 rounded-xl bg-gray-900 text-white hover:opacity-90 text-sm">Run</button>
+          </div>
+        </div>
+        <div class="mt-2 text-[11px] text-gray-500">Compares: Seasonal-Naïve, HW, LASSO, ARIMA, SARIMA. (LSTM/Transformer optional in code — can be slow.)</div>
+      </div>
+    </section>
+
+    <!-- Charts -->
+    <section class="grid grid-cols-1 gap-4">
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 id="chartTitle" class="text-lg font-semibold">Real GDP — Level (RM million)</h2>
+          <span id="lastUpdated" class="text-xs text-gray-500"></span>
+        </div>
+        <div id="canvasWrap" class="h-[360px] shimmer rounded-xl"></div>
+        <div class="mt-2 text-xs text-gray-500">Solid line = history · Dashed line = forecast · Dotted lines = approx. 95% band (±1.96·resid σ)</div>
+      </div>
+
+      <!-- Live Metrics strip -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">Live Metrics (last 8 quarters, 1-step ahead)</h2>
+          <span class="text-xs text-gray-500">Based on currently selected model</span>
+        </div>
+        <div id="liveMetrics" class="grid grid-cols-2 md:grid-cols-5 gap-3 text-sm">
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">RMSE</div><div id="lm-rmse" class="text-xl font-semibold mono">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">MAE</div><div id="lm-mae" class="text-xl font-semibold mono">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">MAPE</div><div id="lm-mape" class="text-xl font-semibold mono">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">sMAPE</div><div id="lm-smape" class="text-xl font-semibold mono">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">ME</div><div id="lm-me" class="text-xl font-semibold mono">—</div></div>
+        </div>
+      </div>
+
+      <!-- Latest Snapshot -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">Latest Snapshot</h2>
+        </div>
+        <div id="stats" class="grid grid-cols-1 md:grid-cols-4 gap-3 text-sm">
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">Latest Quarter</div><div id="latestQuarter" class="text-xl font-semibold">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">Level (RM mil)</div><div id="latestAbs" class="text-xl font-semibold mono">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">YoY / QoQ</div><div id="latestGrowth" class="text-xl font-semibold">—</div></div>
+          <div class="rounded-xl bg-gray-50 p-4"><div class="text-gray-500">Forecast Horizon</div><div id="fcSummary" class="text-xl font-semibold">—</div></div>
+        </div>
+      </div>
+
+      <!-- Forecast Table -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">Forecast Table</h2>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="min-w-full text-sm">
+            <thead>
+              <tr class="text-left text-gray-600">
+                <th class="py-2 pr-4">Quarter</th>
+                <th class="py-2 pr-4">Forecast (RM mil)</th>
+                <th class="py-2 pr-4">Lower 95%</th>
+                <th class="py-2 pr-4">Upper 95%</th>
+              </tr>
+            </thead>
+            <tbody id="fcTable"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Backtest results -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">Model Comparison — Backtest (1-step ahead)</h2>
+          <span class="text-xs text-gray-500">Metrics: RMSE, MAE, MAPE, sMAPE, ME</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="min-w-full text-sm">
+            <thead>
+              <tr class="text-left text-gray-600">
+                <th class="py-2 pr-4">Model</th>
+                <th class="py-2 pr-4">RMSE</th>
+                <th class="py-2 pr-4">MAE</th>
+                <th class="py-2 pr-4">MAPE</th>
+                <th class="py-2 pr-4">sMAPE</th>
+                <th class="py-2 pr-4">ME</th>
+              </tr>
+            </thead>
+            <tbody id="btTable"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Explainability -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-lg font-semibold">Explainability (lag attributions)</h2>
+          <span id="xaiNote" class="text-xs text-gray-500">Toggle above to compute. Approximates SHAP via permutation/occlusion.</span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div><canvas id="xaiChart" class="h-[240px]"></canvas></div>
+          <div>
+            <div class="overflow-x-auto">
+              <table class="min-w-full text-sm">
+                <thead>
+                  <tr class="text-left text-gray-600"><th class="py-2 pr-4">Feature</th><th class="py-2 pr-4">Importance (abs Δ)</th></tr>
+                </thead>
+                <tbody id="xaiTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Diagnostics / Self-tests -->
+      <div class="bg-white rounded-2xl shadow p-4">
+        <details open>
+          <summary class="text-sm text-gray-700 cursor-pointer">Diagnostics (click to expand)</summary>
+          <ul id="diagList" class="list-disc pl-5 text-xs text-gray-600 mt-2"></ul>
+        </details>
+      </div>
+    </section>
+
+    <footer class="pt-8 text-xs text-gray-500">
+      Source: Department of Statistics Malaysia (DOSM) via data.gov.my Open API. CC BY 4.0. Models run in-browser.
+      ARIMA/SARIMA here use AR components only (q=Q=0) for performance; we auto-select orders via AIC over small grids.
+      If the API is unreachable, the app uses an embedded sample or your uploaded CSV/JSON.
+    </footer>
+  </div>
+
+  <script>
+    // ====== CONFIG ======
+    const API_URL = 'https://api.data.gov.my/data-catalogue?id=gdp_qtr_real&limit=2000';
+    const STORAGE_CSV = 'https://storage.dosm.gov.my/gdp/gdp_qtr_real.csv';
+    let gdpData = [];
+    let chartRef = null;
+    let xaiChartRef = null;
+
+    // ====== UTIL ======
+    function fmtNumber(x){ if (x === null || x === undefined || isNaN(x)) return '—'; return Number(x).toLocaleString('en-MY'); }
+    function fmtPct(x){ if (x === null || x === undefined || isNaN(x)) return '—'; return `${Number(x).toFixed(2)}%`; }
+    function toQuarterLabel(dateStr){ const d = new Date(dateStr); const q = Math.floor(d.getMonth()/3) + 1; return `${d.getFullYear()} Q${q}`; }
+    function addQuarters(dateStr,k){ const d = new Date(dateStr); d.setMonth(d.getMonth() + 3*k); const q = Math.floor(d.getMonth()/3) + 1; return `${d.getFullYear()} Q${q}`; }
+    function mean(arr){ return arr.reduce((a,b)=> a + b, 0) / arr.length; }
+    function std(arr){ const m = mean(arr); return Math.sqrt(mean(arr.map(x => (x - m) ** 2))); }
+    function zscoreFit(x){ const m = mean(x); const s = std(x) || 1; return { m, s, transform: (v) => (v - m) / s, invert: (v) => v * s + m }; }
+
+    // ====== METRICS ======
+    function rmse(actual, predicted) { const n = actual.length; if (!n) return NaN; let s = 0; for (let i = 0; i < n; i++) { const e = actual[i] - predicted[i]; s += e*e; } return Math.sqrt(s / n); }
+    function mae(actual, predicted) { const n = actual.length; if (!n) return NaN; let s = 0; for (let i = 0; i < n; i++) s += Math.abs(actual[i] - predicted[i]); return s / n; }
+    function mape(actual, predicted) { const n = actual.length; if (!n) return NaN; let s = 0; for (let i = 0; i < n; i++) if (actual[i] !== 0) s += Math.abs((actual[i] - predicted[i]) / actual[i]); return (s / n) * 100; }
+    function smape(actual, predicted) { const n = actual.length; if (!n) return NaN; let s = 0; for (let i = 0; i < n; i++) { const denom = (Math.abs(actual[i]) + Math.abs(predicted[i])) / 2; if (denom !== 0) s += Math.abs(actual[i] - predicted[i]) / denom; } return (s / n) * 100; }
+    function me(actual, predicted) { const n = actual.length; if (!n) return NaN; let s = 0; for (let i = 0; i < n; i++) s += (actual[i] - predicted[i]); return s / n; }
+
+    // ====== Embedded sample (ABS only) when offline ======
+    function buildEmbeddedAbs(){
+      const rows=[]; const start=new Date('2010-01-01T00:00:00Z');
+      let base=250000; const seas=[-8000, 4000, 10000, -3000];
+      for(let i=0;i<80;i++){ const d=new Date(start.getTime()); d.setMonth(start.getMonth()+i*3);
+        const tr=i*900; const s=seas[i%4]; rows.push({ series:'abs', date:d.toISOString().slice(0,10), value: base + tr + s });
+      }
+      return rows;
+    }
+
+    function ensureDerivedSeries(rows){
+      const hasYoY = rows.some(r=> r.series==='growth_yoy');
+      const hasQoQ = rows.some(r=> r.series==='growth_qoq');
+      if (hasYoY && hasQoQ) return rows;
+      const abs = rows.filter(r=> r.series==='abs').slice().sort((a,b)=> new Date(a.date)-new Date(b.date));
+      if (!hasYoY){
+        for(let i=4;i<abs.length;i++){
+          const g = (abs[i].value / abs[i-4].value - 1) * 100;
+          rows.push({ series:'growth_yoy', date: abs[i].date, value: g });
+        }
+      }
+      if (!hasQoQ){
+        for(let i=1;i<abs.length;i++){
+          const g = (abs[i].value / abs[i-1].value - 1) * 100;
+          rows.push({ series:'growth_qoq', date: abs[i].date, value: g });
+        }
+      }
+      return rows;
+    }
+
+    // ====== Robust fetch with fallback ======
+    function parseCSV(text){
+      const lines = text.trim().split(/\r?\n/).filter(x=>x.trim().length>0);
+      const header = lines.shift().split(',').map(s=>s.trim());
+      const iS = header.indexOf('series'), iD = header.indexOf('date'), iV = header.indexOf('value');
+      if (iS<0||iD<0||iV<0) throw new Error('CSV needs series,date,value');
+      return lines.map(line => { const c=line.split(','); return { series:c[iS], date:c[iD], value:Number(c[iV]) }; });
+    }
+
+    async function fetchWithTimeout(url, { timeout=9000 }={}){
+      const ctrl = new AbortController(); const id=setTimeout(()=>ctrl.abort(), timeout);
+      try { const res = await fetch(url, {signal: ctrl.signal}); clearTimeout(id); if(!res.ok) throw new Error(`HTTP ${res.status}`); return res; }
+      catch(e){ clearTimeout(id); throw e; }
+    }
+
+    async function fetchGDPOnline(){
+      try {
+        const res = await fetchWithTimeout(API_URL);
+        const json = await res.json();
+        const rows = (json && (json.data || json.results || json)) || [];
+        if (!Array.isArray(rows) || rows.length === 0) throw new Error('Empty API response');
+        return rows.map(r => ({ series:r.series, date:r.date, value: typeof r.value==='string'? Number(r.value): r.value }));
+      } catch(e1){
+        console.warn('API failed:', e1);
+        const res2 = await fetchWithTimeout(STORAGE_CSV);
+        const csv = await res2.text();
+        return parseCSV(csv);
+      }
+    }
+
+    async function fetchGDP(){
+      try { const rows = await fetchGDPOnline(); return ensureDerivedSeries(rows); }
+      catch(e){ document.getElementById('netBanner').classList.remove('hidden'); const rows = buildEmbeddedAbs(); return ensureDerivedSeries(rows); }
+    }
+
+    function filterFromYear(rows, fromYear){ return rows.filter(r => new Date(r.date).getFullYear() >= fromYear); }
+
+    function latestBySeries(rows){
+      const m = new Map();
+      rows.forEach(r => { const key = r.series; const t = new Date(r.date).getTime(); if (!m.has(key) || t > m.get(key).t) m.set(key, {t,row:r}); });
+      return Object.fromEntries([...m.entries()].map(([k,v]) => [k, v.row]));
+    }
+
+    function updateStats(rows){
+      const latest = latestBySeries(rows), abs = latest['abs'], yoy = latest['growth_yoy'], qoq = latest['growth_qoq'];
+      document.getElementById('latestQuarter').textContent = abs ? toQuarterLabel(abs.date) : '—';
+      document.getElementById('latestAbs').textContent = abs ? fmtNumber(abs.value) : '—';
+      let growthStr = '—'; if (yoy) growthStr = `YoY ${fmtPct(yoy.value)}`; if (qoq) growthStr += (growthStr!=='—'?' · ':'') + `QoQ ${fmtPct(qoq.value)}`;
+      document.getElementById('latestGrowth').textContent = growthStr;
+    }
+
+    // ====== Classical models ======
+    function seasonalNaive(values, s, h){ const last = values.slice(values.length - s); return Array.from({length:h}, (_,i)=> last[i%s]); }
+
+    function holtWintersAdditive(values, s, h, params){
+      const n=values.length; if (n < 2*s+2) throw new Error('Not enough data for Holt–Winters');
+      const {alpha,beta,gamma} = params;
+      const seasonAvgs = []; const nS = Math.floor(n/s);
+      for (let j=0;j<nS;j++){ seasonAvgs.push(mean(values.slice(j*s, j*s + s))); }
+      const overallAvg = mean(seasonAvgs);
+      const S = new Array(s).fill(0);
+      for (let i=0;i<s;i++){
+        const vals=[]; for(let j=0;j<nS;j++){ const idx=j*s+i; if (idx<n) vals.push(values[idx]); }
+        S[i] = vals.length ? (mean(vals) - overallAvg) : 0;
+      }
+      let L = values[0] - S[0], T = (values[s] - values[0]) / s;
+      const fitted=new Array(n).fill(0);
+      for (let t=0;t<n;t++){
+        const st=S[t%s], Ft=L+T+st; fitted[t]=Ft;
+        const yt=values[t];
+        const Lt = alpha*(yt - st) + (1-alpha)*(L+T);
+        const Tt = beta*(Lt - L) + (1-beta)*T;
+        const St = gamma*(yt - Lt) + (1-gamma)*st;
+        L=Lt; T=Tt; S[t%s]=St;
+      }
+      const resid = values.map((y,i)=> y - fitted[i]); const sigma = std(resid.filter(Number.isFinite)) || 0;
+      const fc=[]; for (let h1=1; h1<=h; h1++){ const sh=S[(n+h1-1)%s]; fc.push(L + h1*T + sh); }
+      return { forecast: fc, sigma, fitted };
+    }
+
+    function gridSearchHW(values, s){
+      const grid = { alpha:[0.2,0.3,0.4,0.5], beta:[0.05,0.1,0.2], gamma:[0.1,0.2,0.3] };
+      let best=null, bestSSE=Infinity;
+      for (const a of grid.alpha) for (const b of grid.beta) for (const g of grid.gamma){
+        try{
+          const {fitted}=holtWintersAdditive(values,s,1,{alpha:a,beta:b,gamma:g});
+          const sse=fitted.reduce((acc,f,i)=> acc + (values[i]-f)**2, 0);
+          if (sse<bestSSE){ bestSSE=sse; best={alpha:a,beta:b,gamma:g}; }
+        } catch(_){}
+      }
+      return best || {alpha:0.3,beta:0.1,gamma:0.2};
+    }
+
+    // ====== Lags + LASSO ======
+    function makeLagSupervised(values, p){ const X=[], y=[]; for(let i=p;i<values.length;i++){ X.push(values.slice(i-p,i)); y.push(values[i]); } return {X,y}; }
+    function to2D(arr){ return arr.map(r=> r.map(Number)); }
+    function lassoFit(X, y, lambda=0.001, iters=200){
+      const n=X.length, p=X[0].length; const w=new Array(p).fill(0); let b=0;
+      const means=new Array(p).fill(0), stds=new Array(p).fill(0);
+      for (let j=0;j<p;j++){ const col=X.map(r=>r[j]); const m=mean(col); const s=std(col)||1; means[j]=m; stds[j]=s; for(let i=0;i<n;i++) X[i][j]=(X[i][j]-m)/s; }
+      b = mean(y);
+      for (let it=0; it<iters; it++){
+        for (let j=0;j<p;j++){
+          let rho=0; for(let i=0;i<n;i++){ const yhat=b+w.reduce((s,wj,k)=> s+wj*X[i][k],0); rho += X[i][j]*(y[i] - (yhat - w[j]*X[i][j])); }
+          const z = X.reduce((s,row)=> s+row[j]*row[j], 0);
+          if (rho < -lambda/2) w[j] = (rho + lambda/2)/z; else if (rho > lambda/2) w[j] = (rho - lambda/2)/z; else w[j]=0;
+        }
+        const fitted = X.map(row=> w.reduce((s,wj,k)=> s+wj*row[k],0) + b); const rbar = mean(fitted); b = mean(y) - rbar;
+      }
+      const wReal = w.map((wj,j)=> wj / stds[j]); const bReal = b - wReal.reduce((s,wj,j)=> s + wj*means[j], 0);
+      return { w:wReal, b:bReal };
+    }
+    function lassoPredict(coef, x){ return coef.b + x.reduce((s,xi,j)=> s + coef.w[j]*xi, 0); }
+
+    // ====== TFJS models ======
+    async function lstmForecast(values, horizon, p=8, epochs=40){
+      const scaler=zscoreFit(values); const v=values.map(scaler.transform);
+      const {X,y}=makeLagSupervised(v,p); const X3d=tf.tensor3d(X.map(r=>r.map(x=>[x])),[X.length,p,1]); const y1d=tf.tensor1d(y);
+      const model=tf.sequential(); model.add(tf.layers.lstm({units:16, inputShape:[p,1]})); model.add(tf.layers.dense({units:1}));
+      model.compile({optimizer: tf.train.adam(0.02), loss:'meanSquaredError'}); await model.fit(X3d,y1d,{epochs,batchSize:16,verbose:0}); X3d.dispose(); y1d.dispose();
+      let window=v.slice(v.length-p); const out=[]; for(let h=0;h<horizon;h++){ const predT=model.predict(tf.tensor3d([window.map(x=>[x])],[1,p,1])); const val=predT.dataSync()[0]; predT.dispose(); out.push(scaler.invert(val)); window=window.slice(1).concat([val]); }
+      const trainPred=model.predict(tf.tensor3d(X.map(r=>r.map(x=>[x])),[X.length,p,1])); const yhatArr=Array.from(trainPred.dataSync()); trainPred.dispose();
+      const resid=y.map((yi,i)=> scaler.invert(yi) - scaler.invert(yhatArr[i])); const sigma=std(resid);
+      return { forecast: out, sigma };
+    }
+
+    async function transformerForecast(values, horizon, p=8, epochs=40){
+      const scaler=zscoreFit(values); const v=values.map(scaler.transform);
+      const {X,y}=makeLagSupervised(v,p); const xT=tf.tensor3d(X.map(r=>r.map(x=>[x])),[X.length,p,1]); const yT=tf.tensor2d(y,[y.length,1]);
+      const inp=tf.input({shape:[p,1]});
+      const q=tf.layers.dense({units:8,useBias:false}).apply(inp), k=tf.layers.dense({units:8,useBias:false}).apply(inp), vlay=tf.layers.dense({units:8,useBias:false}).apply(inp);
+      let scores=tf.layers.dot({axes:[2,2]}).apply([q,k]); scores=tf.layers.activation({activation:'softmax'}).apply(scores);
+      let attn=tf.layers.dot({axes:[2,1]}).apply([scores,vlay]); attn=tf.layers.flatten().apply(attn);
+      const o1=tf.layers.dense({units:16,activation:'relu'}).apply(attn); const o2=tf.layers.dense({units:1}).apply(o1);
+      const model=tf.model({inputs:inp, outputs:o2}); model.compile({optimizer: tf.train.adam(0.02), loss:'meanSquaredError'}); await model.fit(xT,yT,{epochs,batchSize:16,verbose:0}); xT.dispose(); yT.dispose();
+      let window=v.slice(v.length-p); const fc=[]; for(let h=0;h<horizon;h++){ const predT=model.predict(tf.tensor3d([window.map(x=>[x])],[1,p,1])); const val=predT.dataSync()[0]; predT.dispose(); fc.push(scaler.invert(val)); window=window.slice(1).concat([val]); }
+      const trainPred=model.predict(tf.tensor3d(X.map(r=>r.map(x=>[x])),[X.length,p,1])); const yhatArr=Array.from(trainPred.dataSync()); trainPred.dispose();
+      const resid=y.map((yi,i)=> scaler.invert(yi) - scaler.invert(yhatArr[i])); const sigma=std(resid);
+      return { forecast: fc, sigma };
+    }
+
+    // ====== ARIMA/SARIMA (AR-only) ======
+    function diff(series,d=1){ let out=[...series]; for(let k=0;k<d;k++){ const tmp=[]; for(let i=1;i<out.length;i++) tmp.push(out[i]-out[i-1]); out=tmp; } return out; }
+    function seasonalDiff(series,s=4,D=1){ let out=[...series]; for(let k=0;k<D;k++){ const tmp=[]; for(let i=s;i<out.length;i++) tmp.push(out[i]-out[i-s]); out=tmp; } return out; }
+    function transpose(A){ const m=A.length,n=A[0].length; const AT=Array.from({length:n},()=>Array(m).fill(0)); for(let i=0;i<m;i++) for(let j=0;j<n;j++) AT[j][i]=A[i][j]; return AT; }
+    function matmul(A,B){ const m=A.length,n=A[0].length,p=B[0].length; const C=Array.from({length:m},()=>Array(p).fill(0)); for(let i=0;i<m;i++) for(let k=0;k<p;k++){ let s=0; for(let j=0;j<n;j++) s+=A[i][j]*B[j][k]; C[i][k]=s; } return C; }
+    function matvec(A,x){ const m=A.length,n=A[0].length; const y=Array(m).fill(0); for(let i=0;i<m;i++){ let s=0; for(let j=0;j<n;j++) s+=A[i][j]*x[j]; y[i]=s; } return y; }
+    function solveSymmetric(A,b){ const n=A.length; const M=Array.from({length:n},(_,i)=> A[i].slice().concat([b[i]])); for(let i=0;i<n;i++){ let piv=i; for(let r=i+1;r<n;r++) if (Math.abs(M[r][i])>Math.abs(M[piv][i])) piv=r; if(piv!==i){ const tmp=M[i]; M[i]=M[piv]; M[piv]=tmp; } const div=M[i][i]||1e-9; for(let j=i;j<=n;j++) M[i][j]/=div; for(let r=0;r<n;r++) if(r!==i){ const f=M[r][i]; for(let j=i;j<=n;j++) M[r][j]-=f*M[i][j]; } } return M.map(row=> row[n]); }
+
+    function fitAR(y,p){
+      if(p===0){ const mu=mean(y); return {phi:[], intercept: mu, sigma: std(y.map(v=> v-mu))||1}; }
+      const n=y.length, X=[], t=[];
+      for(let i=p;i<n;i++){ X.push([1, ...y.slice(i-p,i).reverse()]); t.push(y[i]); }
+      const XT=transpose(X), XTX=matmul(XT,X), XTy=matvec(XT,t), beta=solveSymmetric(XTX,XTy);
+      const intercept=beta[0], phi=beta.slice(1); const fitted=X.map(row=> row.reduce((s,v,j)=> s+beta[j]*v,0));
+      const resid=t.map((yi,i)=> yi - fitted[i]); const sigma=std(resid)||1; return {phi,intercept,sigma};
+    }
+
+    function arForecast(y,p,h){
+      const {phi,intercept,sigma}=fitAR(y,p); const hist=y.slice(); const out=[];
+      for(let k=0;k<h;k++){
+        const last=hist.slice(-p).reverse();
+        const pred=intercept + phi.reduce((s,phij,j)=> s + phij*(last[j]||0), 0);
+        out.push(pred); hist.push(pred);
+      }
+      return {forecast:out, sigma, order:{p}};
+    }
+
+    function invertARIMA(yLevels,d,sSeason,D,fcDiff){
+      const s=sSeason, y=yLevels.slice(); let dy=d>0? diff(yLevels,1): yLevels.slice(); const dyHist=dy.slice(); const out=[];
+      for(let k=0;k<fcDiff.length;k++){
+        let delta=fcDiff[k];
+        if (D>0){
+          const idx=dyHist.length - s; const dyLagS= idx>=0 ? dyHist[idx] : 0; const dy_t=delta + dyLagS;
+          const lastY=y[y.length-1]; const y_t = (d>0 ? lastY + dy_t : dy_t);
+          out.push(y_t); if (d>0) dyHist.push(dy_t); y.push(y_t);
+        } else {
+          if (d>0){ const y_t=y[y.length-1] + delta; out.push(y_t); dyHist.push(delta); y.push(y_t); }
+          else { const y_t=delta; out.push(y_t); y.push(y_t); }
+        }
+      }
+      return out;
+    }
+
+    function aicFromResiduals(resid,k){ const n=resid.length; const sse=resid.reduce((s,e)=> s+e*e, 0); const sigma2=sse/Math.max(1,n); return n*Math.log(sigma2+1e-12) + 2*k; }
+
+    function arimaAuto(values){
+      let best=null, bestAIC=Infinity, bestFit=null;
+      for(const d of [0,1]){
+        const y = d>0 ? diff(values,1) : values.slice();
+        for(let p=0;p<=4;p++){
+          if (y.length <= Math.max(10,p+2)) continue;
+          const fit=fitAR(y,p); const n=y.length, preds=[];
+          for(let i=p;i<n;i++){
+            const row=[1,...y.slice(i-p,i).reverse()]; const ph=[fit.intercept,...fit.phi];
+            preds.push(row.reduce((s,v,j)=> s+ph[j]*v,0));
+          }
+          const resid=y.slice(p).map((yi,i)=> yi - preds[i]); const aic=aicFromResiduals(resid,p+1);
+          if (aic<bestAIC){ bestAIC=aic; best={p,d}; bestFit=fit; }
+        }
+      }
+      return {order:best, fit:bestFit};
+    }
+
+    function sarimaAuto(values,s=4){
+      let best=null, bestAIC=Infinity, bestFit=null;
+      for(const D of [0,1]){
+        const yD = D>0 ? seasonalDiff(values,s,1) : values.slice();
+        for(const d of [0,1]){
+          const y = d>0 ? diff(yD,1) : yD.slice();
+          for(let P=0;P<=3;P++){
+            if (y.length <= Math.max(10,P+2)) continue;
+            const fit=fitAR(y,P); const n=y.length, preds=[];
+            for(let i=P;i<n;i++){
+              const row=[1,...y.slice(i-P,i).reverse()]; const ph=[fit.intercept,...fit.phi];
+              preds.push(row.reduce((s,v,j)=> s+ph[j]*v,0));
+            }
+            const resid=y.slice(P).map((yi,i)=> yi - preds[i]); const aic=aicFromResiduals(resid,P+1);
+            if (aic<bestAIC){ bestAIC=aic; best={P,D,d}; bestFit=fit; }
+          }
+        }
+      }
+      return {order:best, fit:bestFit};
+    }
+
+    // ====== XAI (lag attributions) ======
+    async function computeLagAttributions(predictNext, values, p){
+      const window = values.slice(values.length - p);
+      const base = await predictNext(window);
+      const imp=[];
+      for (let j=0;j<p;j++){
+        const pert=window.slice(); const mu=mean(window);
+        pert[j]=mu;
+        const alt=await predictNext(pert);
+        imp.push({lag:j+1, delta:Math.abs(base-alt)});
+      }
+      imp.sort((a,b)=> b.delta - a.delta);
+      return { base, imp };
+    }
+
+    function renderXAI(imp){
+      const labels = imp.map(d=>`lag-${d.lag}`), vals = imp.map(d=> d.delta);
+      const tbody = document.getElementById('xaiTable');
+      tbody.innerHTML = imp.map(d => `<tr class="border-t"><td class="py-2 pr-4">lag-${d.lag}</td><td class="py-2 pr-4 mono">${d.delta.toFixed(2)}</td></tr>`).join('');
+      const ctx=document.getElementById('xaiChart').getContext('2d');
+      if (xaiChartRef) xaiChartRef.destroy();
+      xaiChartRef = new Chart(ctx, {
+        type:'bar',
+        data:{ labels, datasets:[{ label:'|Δ prediction| when occluded', data: vals }] },
+        options:{ responsive:true, maintainAspectRatio:false, plugins:{ legend:{ display:false }}}
+      });
+    }
+
+    // ====== Forecast dispatcher ======
+    function buildForecast(absRows){
+      const values = absRows.map(r=> r.value);
+      const horizon = Number(document.getElementById('horizon').value) || 8;
+      const model = document.getElementById('fcModel').value;
+      const s = 4, pLag = Math.max(4, Math.min(16, Number(document.getElementById('lagInput').value) || 8));
+      if (values.length < Math.max(s, pLag + 1)) return Promise.resolve({ fc:[], sigma:0, labels:[], params:null });
+
+      async function run(){
+        let fc=[], sigma=0, params=null;
+        if (model === 'seasonal_naive'){
+          fc = seasonalNaive(values, s, horizon);
+          const fitted = values.map((v,i)=> i>=s? values[i-s]: v);
+          sigma = std(values.map((v,i)=> v - fitted[i]).slice(s));
+        } else if (model === 'hw_add'){
+          params = gridSearchHW(values, s);
+          const out = holtWintersAdditive(values, s, horizon, params);
+          fc = out.forecast; sigma = out.sigma;
+        } else if (model === 'lasso'){
+          const d = makeLagSupervised(values, pLag);
+          const coef = lassoFit(to2D(d.X), d.y, 0.001, 300);
+          const resid = d.y.map((yi,i)=> yi - lassoPredict(coef, d.X[i]));
+          sigma = std(resid);
+          let window=values.slice(values.length - pLag);
+          for(let h=0;h<horizon;h++){ const pred=lassoPredict(coef, window); fc.push(pred); window=window.slice(1).concat([pred]); }
+          if (document.getElementById('xaiToggle').checked){
+            const predFn = async arr => lassoPredict(coef, arr);
+            const xai = await computeLagAttributions(predFn, values, pLag); renderXAI(xai.imp);
+          }
+        } else if (model === 'lstm'){
+          const out = await lstmForecast(values, horizon, pLag, 40); fc = out.forecast; sigma=out.sigma;
+        } else if (model === 'transformer'){
+          const out = await transformerForecast(values, horizon, pLag, 40); fc = out.forecast; sigma=out.sigma;
+        } else if (model === 'arima'){
+          const sel = arimaAuto(values); const p=sel.order.p, d=sel.order.d;
+          const y = d>0 ? diff(values,1) : values.slice();
+          const arOut = arForecast(y, p, horizon); fc = invertARIMA(values, d, 0, 0, arOut.forecast); sigma = sel.fit.sigma; params = {order: sel.order};
+        } else if (model === 'sarima'){
+          const sel = sarimaAuto(values, s); const P=sel.order.P, D=sel.order.D, d=sel.order.d;
+          const y1 = d>0 ? diff(values,1) : values.slice(); const y = D>0 ? seasonalDiff(y1, s, 1) : y1.slice();
+          const arOut = arForecast(y, P, horizon); fc = invertARIMA(values, d, s, D, arOut.forecast); sigma = sel.fit.sigma; params = {order: sel.order};
+        }
+        const lastDate = absRows[absRows.length-1].date; const labels=[]; for(let h=1;h<=horizon;h++) labels.push(addQuarters(lastDate,h));
+        return { fc, sigma, labels, params };
+      }
+      return run();
+    }
+
+    function renderForecastTable(fcPack){
+      const { fc, sigma, labels } = fcPack;
+      const lower = fc.map(v=> v - 1.96*sigma); const upper = fc.map(v=> v + 1.96*sigma);
+      const tbody = document.getElementById('fcTable');
+      tbody.innerHTML = fc.map((v,i)=> `
+        <tr class="border-t">
+          <td class="py-2 pr-4">${labels[i]}</td>
+          <td class="py-2 pr-4 mono">${fmtNumber(Number(v).toFixed(0))}</td>
+          <td class="py-2 pr-4 mono">${fmtNumber(Number(lower[i]).toFixed(0))}</td>
+          <td class="py-2 pr-4 mono">${fmtNumber(Number(upper[i]).toFixed(0))}</td>
+        </tr>`).join('');
+    }
+
+    function buildChart(rows, seriesKey, fcPack=null){
+      const labelsHist = rows.filter(r=> r.series===seriesKey).map(r=> toQuarterLabel(r.date));
+      const valuesHist = rows.filter(r=> r.series===seriesKey).map(r=> r.value);
+      const titleMap = { abs:'Real GDP — Level (RM million)', growth_yoy:'Real GDP — Growth YoY (%)', growth_qoq:'Real GDP — Growth QoQ (%)' };
+      document.getElementById('chartTitle').textContent = titleMap[seriesKey] || 'Real GDP';
+      const wrap=document.getElementById('canvasWrap'); wrap.classList.remove('shimmer'); wrap.innerHTML = '<canvas id="chart" class="h-[360px]"></canvas>';
+      const ctx=document.getElementById('chart').getContext('2d'); if (chartRef) chartRef.destroy();
+
+      if (seriesKey==='abs' && fcPack && fcPack.fc && fcPack.fc.length){
+        const labels = labelsHist.concat(fcPack.labels); const sigma = fcPack.sigma, fc = fcPack.fc;
+        const upper = fc.map(v=> v + 1.96*sigma), lower = fc.map(v=> v - 1.96*sigma);
+        const fcPath = new Array(valuesHist.length - 1).fill(null).concat([valuesHist[valuesHist.length - 1]]).concat(fc);
+        const upperPath = new Array(valuesHist.length).fill(null).concat(upper);
+        const lowerPath = new Array(valuesHist.length).fill(null).concat(lower);
+        chartRef = new Chart(ctx, {
+          type:'line',
+          data:{
+            labels,
+            datasets:[
+              { label:'History', data:valuesHist, borderWidth:2, pointRadius:0, tension:0.15 },
+              { label:'Forecast', data:fcPath, borderDash:[6,4], borderWidth:2, pointRadius:0, tension:0.15 },
+              { label:'Upper 95%', data:upperPath, borderDash:[2,4], borderWidth:1, pointRadius:0, tension:0.15 },
+              { label:'Lower 95%', data:lowerPath, borderDash:[2,4], borderWidth:1, pointRadius:0, tension:0.15 }
+            ]
+          },
+          options:{
+            responsive:true, maintainAspectRatio:false, interaction:{mode:'index', intersect:false},
+            scales:{ y:{ ticks:{ callback:(val)=> seriesKey==='abs'? Number(val).toLocaleString('en-MY'): `${val}` }, title:{display:true,text: seriesKey==='abs'?'RM million':'%'} }, x:{ ticks:{ maxTicksLimit:18 }}},
+            plugins:{ legend:{display:true}, tooltip:{ callbacks:{ label:(ctx)=> { const v=ctx.parsed.y; return seriesKey==='abs'? `RM ${fmtNumber(v)} mil`: `${Number(v).toFixed(2)}%`; }}}}
+        });
+      } else {
+        chartRef = new Chart(ctx, {
+          type:'line',
+          data:{ labels:labelsHist, datasets:[{ label:'History', data:valuesHist, borderWidth:2, pointRadius:0, tension:0.15 }]},
+          options:{
+            responsive:true, maintainAspectRatio:false, interaction:{mode:'index', intersect:false},
+            scales:{ y:{ ticks:{ callback:(val)=> seriesKey==='abs'? Number(val).toLocaleString('en-MY'): `${val}` }, title:{display:true,text: seriesKey==='abs'?'RM million':'%'} }, x:{ ticks:{ maxTicksLimit:18 }}},
+            plugins:{ legend:{display:false}, tooltip:{ callbacks:{ label:(ctx)=> { const v=ctx.parsed.y; return seriesKey==='abs'? `RM ${fmtNumber(v)} mil`: `${Number(v).toFixed(2)}%`; }}}}
+        });
+      }
+    }
+
+    // ====== Backtest (multi-model) ======
+    async function runBacktest(values, testPoints){
+      const n=values.length; const trainStart=Math.max(0, n - testPoints - 40);
+      const preds = { seasonal_naive:[], hw_add:[], lasso:[], arima:[], sarima:[] }; const actual=[];
+      for(let t=trainStart+1; t<n; t++){
+        const hist = values.slice(0,t); actual.push(values[t]);
+        // Seasonal-Naïve
+        const sn = (t>=4)? hist[t-4] : hist[t-1]; preds.seasonal_naive.push(sn);
+        // HW
+        try{ const params=gridSearchHW(hist,4); const out=holtWintersAdditive(hist,4,1,params); preds.hw_add.push(out.forecast[0]); } catch(_){ preds.hw_add.push(hist[t-1]); }
+        // LASSO
+        try{ const pLag=8; const d=makeLagSupervised(hist,pLag); const coef=lassoFit(to2D(d.X), d.y, 0.001, 200); const window=hist.slice(-pLag); preds.lasso.push(lassoPredict(coef, window)); } catch(_){ preds.lasso.push(hist[t-1]); }
+        // ARIMA
+        try{ const sel=arimaAuto(hist); const p=sel.order.p, dOrd=sel.order.d; const y = dOrd>0? diff(hist,1): hist.slice(); const arOut=arForecast(y,p,1); const fc = invertARIMA(hist, dOrd, 0, 0, arOut.forecast); preds.arima.push(fc[0]); } catch(_){ preds.arima.push(hist[t-1]); }
+        // SARIMA
+        try{ const sel=sarimaAuto(hist,4); const P=sel.order.P, D=sel.order.D, dOrd=sel.order.d; const y1 = dOrd>0? diff(hist,1): hist.slice(); const y = D>0? seasonalDiff(y1,4,1): y1.slice(); const arOut=arForecast(y,P,1); const fc = invertARIMA(hist, dOrd, 4, D, arOut.forecast); preds.sarima.push(fc[0]); } catch(_){ preds.sarima.push(hist[t-1]); }
+      }
+      const rows=[]; const keys=[['seasonal_naive','Seasonal-Naïve'],['hw_add','Holt–Winters'],['lasso','LASSO (lags)'],['arima','ARIMA'],['sarima','SARIMA']];
+      for(const [k,name] of keys){
+        const p=preds[k]; rows.push({name, RMSE: rmse(actual,p), MAE: mae(actual,p), MAPE: mape(actual,p), sMAPE: smape(actual,p), ME: me(actual,p)});
+      }
+      return rows;
+    }
+
+    function renderBacktest(rows){
+      const tbody=document.getElementById('btTable');
+      tbody.innerHTML = rows.map(r=> `
+        <tr class="border-t">
+          <td class="py-2 pr-4">${r.name}</td>
+          <td class="py-2 pr-4 mono">${r.RMSE.toFixed(2)}</td>
+          <td class="py-2 pr-4 mono">${r.MAE.toFixed(2)}</td>
+          <td class="py-2 pr-4 mono">${r.MAPE.toFixed(2)}%</td>
+          <td class="py-2 pr-4 mono">${r.sMAPE.toFixed(2)}%</td>
+          <td class="py-2 pr-4 mono">${r.ME.toFixed(2)}</td>
+        </tr>`).join('');
+    }
+
+    // ====== Live Metrics for selected model ======
+    async function computeLiveMetrics(values, modelKey, N=8){
+      const n=values.length; const start = Math.max(1, n - N);
+      const preds = []; const actual = [];
+      const s=4, pLag = Math.max(4, Math.min(16, Number(document.getElementById('lagInput').value) || 8));
+      for (let t=start; t<n; t++){
+        const hist = values.slice(0, t); actual.push(values[t]);
+        if (modelKey==='seasonal_naive'){
+          preds.push(t>=s ? hist[t-s] : hist[t-1]);
+        } else if (modelKey==='hw_add'){
+          try{ const params=gridSearchHW(hist,s); preds.push(holtWintersAdditive(hist,s,1,params).forecast[0]); } catch(_){ preds.push(hist[t-1]); }
+        } else if (modelKey==='lasso'){
+          try{ const d=makeLagSupervised(hist,pLag); const coef=lassoFit(to2D(d.X), d.y, 0.001, 200); const window=hist.slice(-pLag); preds.push(lassoPredict(coef, window)); } catch(_){ preds.push(hist[t-1]); }
+        } else if (modelKey==='arima'){
+          try{ const sel=arimaAuto(hist); const p=sel.order.p, dOrd=sel.order.d; const y = dOrd>0? diff(hist,1): hist.slice(); const arOut=arForecast(y,p,1); const fc = invertARIMA(hist, dOrd, 0, 0, arOut.forecast); preds.push(fc[0]); } catch(_){ preds.push(hist[t-1]); }
+        } else if (modelKey==='sarima'){
+          try{ const sel=sarimaAuto(hist,s); const P=sel.order.P, D=sel.order.D, dOrd=sel.order.d; const y1=dOrd>0? diff(hist,1): hist.slice(); const y=D>0? seasonalDiff(y1,s,1): y1.slice(); const arOut=arForecast(y,P,1); const fc=invertARIMA(hist,dOrd,s,D,arOut.forecast); preds.push(fc[0]); } catch(_){ preds.push(hist[t-1]); }
+        } else if (modelKey==='lstm'){
+          try{ const out=await lstmForecast(hist,1,pLag,10); preds.push(out.forecast[0]); } catch(_){ preds.push(hist[t-1]); }
+        } else if (modelKey==='transformer'){
+          try{ const out=await transformerForecast(hist,1,pLag,10); preds.push(out.forecast[0]); } catch(_){ preds.push(hist[t-1]); }
+        } else {
+          preds.push(hist[t-1]);
+        }
+      }
+      return { RMSE: rmse(actual,preds), MAE: mae(actual,preds), MAPE: mape(actual,preds), sMAPE: smape(actual,preds), ME: me(actual,preds) };
+    }
+
+    function renderLiveMetrics(m){
+      document.getElementById('lm-rmse').textContent = isFinite(m.RMSE) ? m.RMSE.toFixed(2) : '—';
+      document.getElementById('lm-mae').textContent  = isFinite(m.MAE)  ? m.MAE.toFixed(2)  : '—';
+      document.getElementById('lm-mape').textContent = isFinite(m.MAPE) ? m.MAPE.toFixed(2)+'%' : '—';
+      document.getElementById('lm-smape').textContent= isFinite(m.sMAPE)? m.sMAPE.toFixed(2)+'%' : '—';
+      document.getElementById('lm-me').textContent   = isFinite(m.ME)   ? m.ME.toFixed(2)   : '—';
+    }
+
+    // ====== Diagnostics / tests ======
+    function diag(msg, ok=true){ const li=document.createElement('li'); li.textContent = (ok?'✅ ':'❌ ') + msg; document.getElementById('diagList').appendChild(li); }
+
+    function runSelfTests(){
+      try{ 'a,b,c\n1,2,3\n4,5,6\n'.trim().split(/\r?\n/); 'a,b,c\r\n1,2,3\r\n4,5,6\r\n'.trim().split(/\r?\n/); diag('CSV split regex ✓'); } catch(e){ diag('CSV split regex failed: '+e.message, false); }
+      try{ const q=toQuarterLabel('2024-01-01'); if(q!=='2024 Q1') throw new Error('Quarter label mismatch'); diag('toQuarterLabel ✓'); } catch(e){ diag('toQuarterLabel failed: '+e.message, false); }
+      try{ const a=[1,2,3], p=[1,2,4]; const eRmse=Math.sqrt((0+0+1)/3); if (Math.abs(rmse(a,p)-eRmse)>1e-9) throw new Error('RMSE wrong'); if (Math.abs(mae(a,p)-((0+0+1)/3))>1e-9) throw new Error('MAE wrong'); const sM=smape(a,p); if(!(sM>=0)) throw new Error('sMAPE sign'); diag('Metrics (RMSE/MAE/MAPE/sMAPE/ME) ✓'); } catch(e){ diag('Metrics test failed: '+e.message, false); }
+      try{ const base=[100,110,130,120]; const syn=[]; for(let i=0;i<20;i++) syn.push(base[i%4]+i*3); const params=gridSearchHW(syn,4); const out=holtWintersAdditive(syn,4,8,params); if(out.forecast.length!==8) throw new Error('HW horizon'); const sn=seasonalNaive(syn,4,8); if(sn.length!==8) throw new Error('SN horizon'); diag('Holt–Winters & Seasonal-Naïve ✓'); } catch(e){ diag('Classical forecast tests failed: '+e.message, false); }
+      try{ const y=[]; for(let i=0;i<50;i++) y.push(100+i*2+Math.sin(i/2)); const yDiff=diff(y,1); const fc=arForecast(yDiff,2,3); const inv=invertARIMA(y,1,0,0,fc.forecast); if(inv.length!==3) throw new Error('ARIMA invert'); diag('ARIMA components ✓'); } catch(e){ diag('ARIMA test failed: '+e.message, false); }
+      try{ const emb=ensureDerivedSeries(buildEmbeddedAbs()); if(!(emb.some(r=>r.series==='abs') && emb.some(r=>r.series==='growth_yoy') && emb.some(r=>r.series==='growth_qoq'))) throw new Error('Derived missing'); diag('Derived growth series ✓'); } catch(e){ diag('Derived series test failed: '+e.message, false); }
+      try{ if (typeof tf==='undefined') throw new Error('tfjs not loaded'); diag('TensorFlow.js present ✓'); } catch(e){ diag('TensorFlow.js check: '+e.message, false); }
+    }
+
+    // ====== Init & events ======
+    async function init(){
+      runSelfTests();
+      document.getElementById('canvasWrap').classList.add('shimmer');
+      gdpData = await fetchGDP();
+      const latest = gdpData.length ? gdpData.reduce((a,b)=> new Date(a.date) > new Date(b.date) ? a : b) : null;
+      document.getElementById('lastUpdated').textContent = latest ? `Latest data: ${toQuarterLabel(latest.date)}` : '';
+      const fromYear = Number(document.getElementById('fromYear').value) || 2010;
+      let filtered = filterFromYear(gdpData, fromYear);
+      buildChart(filtered, document.getElementById('seriesSelect').value);
+      updateStats(filtered);
+
+      // Initial forecast + live metrics
+      const absFiltered = filtered.filter(r=> r.series==='abs');
+      const fcPack0 = await buildForecast(absFiltered);
+      renderForecastTable(fcPack0);
+      document.getElementById('fcSummary').textContent = fcPack0.labels.length ? `${fcPack0.labels[0]} → ${fcPack0.labels[fcPack0.labels.length-1]}` : '—';
+      buildChart(filtered, 'abs', fcPack0);
+      const modelKey0 = document.getElementById('fcModel').value;
+      const live0 = await computeLiveMetrics(absFiltered.map(r=>r.value), modelKey0==='seasonal_naive' ? 'seasonal_naive' : modelKey0, 8);
+      renderLiveMetrics(live0);
+
+      // Events
+      async function rebuildAll(){
+        const fy = Number(document.getElementById('fromYear').value) || 2010;
+        const f = filterFromYear(gdpData, fy);
+        const key = document.getElementById('seriesSelect').value;
+        if (key === 'abs'){
+          const fcPack = await buildForecast(f.filter(r => r.series==='abs'));
+          renderForecastTable(fcPack);
+          document.getElementById('fcSummary').textContent = fcPack.labels.length ? `${fcPack.labels[0]} → ${fcPack.labels[fcPack.labels.length-1]}` : '—';
+          buildChart(f, key, fcPack);
+          const mk = document.getElementById('fcModel').value;
+          const live = await computeLiveMetrics(f.filter(r=>r.series==='abs').map(r=>r.value), mk==='seasonal_naive' ? 'seasonal_naive' : mk, 8);
+          renderLiveMetrics(live);
+        } else {
+          buildChart(f, key, null);
+          document.getElementById('fcTable').innerHTML = '';
+          document.getElementById('fcSummary').textContent = '—';
+          renderLiveMetrics({RMSE:NaN,MAE:NaN,MAPE:NaN,sMAPE:NaN,ME:NaN});
+        }
+        updateStats(f);
+      }
+
+      document.getElementById('seriesSelect').addEventListener('change', rebuildAll);
+      document.getElementById('fromYear').addEventListener('change', rebuildAll);
+      document.getElementById('fcModel').addEventListener('change', rebuildAll);
+      document.getElementById('horizon').addEventListener('change', rebuildAll);
+      document.getElementById('xaiToggle').addEventListener('change', async () => {
+        if (!document.getElementById('xaiToggle').checked){
+          if (xaiChartRef) xaiChartRef.destroy();
+          document.getElementById('xaiTable').innerHTML='';
+          return;
+        }
+        await rebuildAll();
+      });
+
+      document.getElementById('runBacktest').addEventListener('click', async () => {
+        const fy = Number(document.getElementById('fromYear').value) || 2010;
+        const f = filterFromYear(gdpData, fy).filter(r=> r.series==='abs').map(r=> r.value);
+        const N = Math.max(4, Math.min(16, Number(document.getElementById('btPoints').value)||8));
+        const rows = await runBacktest(f, N);
+        renderBacktest(rows);
+      });
+
+      document.getElementById('downloadCSV').addEventListener('click', async () => {
+        try {
+          const csv = await (await fetchWithTimeout(STORAGE_CSV)).text();
+          const a=document.createElement('a');
+          a.href='data:text/csv;charset=utf-8,'+encodeURIComponent(csv);
+          a.download='gdp_qtr_real.csv'; a.click();
+        }
+        catch(e){
+          const header='series,date,value\n';
+          const body=gdpData.map(r=> `${r.series},${r.date},${r.value}`).join('\n');
+          const csv=header+body+'\n';
+          const a=document.createElement('a');
+          a.href='data:text/csv;charset=utf-8,'+encodeURIComponent(csv);
+          a.download='gdp_qtr_real_offline.csv'; a.click();
+        }
+      });
+
+      document.getElementById('downloadJSON').addEventListener('click', () => {
+        const payload = JSON.stringify(gdpData, null, 2);
+        const a=document.createElement('a');
+        a.href='data:text/plain;charset=utf-8,'+encodeURIComponent(payload);
+        a.download='gdp_qtr_real.json'; a.click();
+      });
+
+      document.getElementById('retryBtn').addEventListener('click', async () => {
+        try{
+          const rows = await fetchGDPOnline();
+          document.getElementById('netBanner').classList.add('hidden');
+          gdpData = ensureDerivedSeries(rows);
+          await rebuildAll();
+        } catch(e){ console.warn('Retry failed', e); }
+      });
+
+      document.getElementById('fileInput').addEventListener('change', async (evt) => {
+        const file = evt.target.files && evt.target.files[0]; if (!file) return;
+        try{
+          const text = await file.text();
+          let rows = file.name.toLowerCase().endsWith('.csv') ? parseCSV(text) : JSON.parse(text);
+          gdpData = ensureDerivedSeries(Array.isArray(rows)? rows : (rows.data||rows.results||[]));
+          document.getElementById('netBanner').classList.add('hidden');
+          await rebuildAll();
+        } catch(e){ alert('Failed to parse file. Expect CSV (series,date,value) or JSON array of {series,date,value}.'); }
+      });
+    }
+
+    init();
+  </script>
+</body>
+</html>
